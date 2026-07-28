@@ -5,6 +5,113 @@ Reference for this workspace. Nx **23.1.0**, package-based install (devDependenc
 
 ---
 
+## 0. Concepts
+
+### Project, target, task
+
+- **Project** — a unit Nx knows about. Here, every npm workspace package, plus the root.
+- **Target** — a named runnable thing on a project. `build`, `serve`, `typecheck`.
+- **Task** — a target on a specific project: `@nx-demo/fleming:build`. What actually gets
+  scheduled, hashed, and cached.
+
+A target is an npm script plus the metadata Nx needs to be smart:
+
+| Property | Question it answers |
+|---|---|
+| `executor` / `command` | how do I run this? |
+| `inputs` | which files, if changed, make the result different? |
+| `outputs` | which files does it produce? |
+| `dependsOn` | what must run before it? |
+| `cache` | may I skip it and replay a previous result? |
+
+Strip that metadata and you're back to npm scripts — which is exactly why
+`npm run build --workspaces` can neither order nor cache anything.
+
+Three places targets come from (all three exist in this repo's history):
+
+1. **npm scripts** → `nx:run-script` executor. The two libs use this.
+2. **Inferred by a plugin** → `@nx/vite/plugin` reads `vite.config.ts`. The two apps use this.
+3. **Hand-written** → `"nx": { "targets": {...} }` in `package.json`, or a `project.json`.
+   Unused here.
+
+### `inputs` vs `dependsOn` — different jobs
+
+- `dependsOn` controls **order**. `["^build"]` = build my dependencies first.
+- `inputs` controls the **cache key**. Nothing else does.
+
+They are not interchangeable. With `dependsOn` but no `^production` in `inputs`, Nx would build
+`design` before `fleming`, then **cache-hit `fleming:build` and ship a stale bundle**.
+
+### Named inputs and the `^` prefix
+
+A **named input** is an alias for a list of globs, declared once in `nx.json.namedInputs`:
+
+```json
+"default":    ["{projectRoot}/**/*", "sharedGlobals"],
+"production": ["default", "!{projectRoot}/**/*.md", "!...spec...", ...],
+"sharedGlobals": ["{workspaceRoot}/tsconfig.base.json"]
+```
+
+`production` = "all my files except ones that can't affect a build".
+
+The **`^` prefix means "of my dependencies, not me"**. It works on any named input.
+So `inputs: ["production", "^production"]` = *my production files + every dependency's
+production files*.
+
+Why the two targets differ:
+
+```json
+"build":     { "inputs": ["production", "^production"] }
+"typecheck": { "inputs": ["default",    "^production"] }
+```
+
+A README can't change a bundle, so `build` uses `production` (which excludes `*.md`).
+Typecheck *does* need to check spec files, so it uses `default` for its own files — but still
+only cares about dependencies' shipped code, hence `^production` on that side.
+
+### How `targetDefaults` resolves
+
+`targetDefaults` is a **fallback layer keyed by target name**, applied to every project.
+A property only takes effect where nothing more specific already set it. Rough precedence,
+lowest to highest: `targetDefaults` → plugin-inferred config → `project.json` /
+`package.json` `"nx".targets` → CLI flags.
+
+So an entry is worth keeping only if some target has a gap it fills:
+
+| Entry | Verdict | Why |
+|---|---|---|
+| `build` | **keep** | The two libs' `build` is a bare `tsc` npm script with no metadata at all. Also supplies `inputs` to the apps — the vite plugin sets `cache` and `outputs` but **not** `inputs` |
+| `typecheck` | **keep** | Same reason |
+| `dev`, `preview` | **deleted** | Only the apps have these, and the plugin already sets `continuous: true`. Verified: `serve` is continuous despite never being named in `targetDefaults` |
+
+### Plugin target-name options
+
+Every `*TargetName` option has a default equal to the plain name:
+
+```js
+// @nx/vite/dist/src/plugins/plugin.js:339-344
+buildTargetName ??= 'build';   serveTargetName ??= 'serve';
+devTargetName   ??= 'dev';     previewTargetName ??= 'preview';
+serveStaticTargetName ??= 'serve-static';   typecheckTargetName ??= 'typecheck';
+// @nx/js/dist/src/plugins/typescript/util.js:28,32
+buildDepsTargetName ?? 'build-deps';   watchDepsTargetName ?? 'watch-deps';
+```
+
+They rename the target the plugin creates — `buildTargetName: "bundle"` makes it
+`nx bundle <project>`. Set them **only** to resolve a collision or express a preference;
+otherwise use the string shorthand:
+
+```json
+"plugins": ["@nx/vite/plugin"]
+```
+
+### `nx.json` is a global input
+
+Editing `nx.json` invalidates **every** cached task in the workspace. A `0/4 cache hit`
+immediately after a config change is expected, not a bug.
+
+---
+
 ## 1. Current state
 
 ### Projects
@@ -20,7 +127,16 @@ Reference for this workspace. Nx **23.1.0**, package-based install (devDependenc
 Dependency edges are `"type": "static"` — Nx derives them by **parsing imports**, not from
 `package.json` `dependencies`. The manifests can drift; the graph stays correct.
 
-Targets come from npm scripts via the `nx:run-script` executor. No `project.json` files, no plugins.
+**Libs** get their targets from npm scripts via the `nx:run-script` executor (plain `tsc`).
+**Apps** have no npm scripts at all — their targets are *inferred* by `@nx/vite/plugin` from
+`vite.config.ts`. No `project.json` files anywhere.
+
+| Project | Targets | Source |
+|---|---|---|
+| `@nx-demo/design` | `build`, `typecheck` | npm scripts + `targetDefaults` |
+| `@nx-demo/scripts` | `build`, `typecheck`, `start` | npm scripts + `targetDefaults` |
+| `@nx-demo/fleming` | `build`, `serve`, `dev`, `preview`, `serve-static`, `typecheck`, `build-deps`, `watch-deps` | inferred by `@nx/vite/plugin` |
+| `@nx-demo/florey` | same 8 | inferred by `@nx/vite/plugin` |
 
 ### `nx.json`
 
@@ -29,20 +145,27 @@ Targets come from npm scripts via the `nx:run-script` executor. No `project.json
   "defaultBase": "master",
   "namedInputs": {
     "default": ["{projectRoot}/**/*", "sharedGlobals"],
-    "production": ["default", "!{projectRoot}/**/*.md"],
+    "production": ["default", "!{projectRoot}/**/*.md",
+                   "!{projectRoot}/**/?(*.)+(spec|test).[jt]s?(x)?(.snap)",
+                   "!{projectRoot}/tsconfig.spec.json", "!{projectRoot}/src/test-setup.[jt]s"],
     "sharedGlobals": ["{workspaceRoot}/tsconfig.base.json"]
   },
   "targetDefaults": {
     "build":     { "dependsOn": ["^build"], "inputs": ["production", "^production"],
                    "outputs": ["{projectRoot}/dist"], "cache": true },
     "typecheck": { "dependsOn": ["^build"], "inputs": ["default", "^production"], "cache": true },
-    "test":      { "cache": true },
-    "dev":       { "cache": false, "continuous": true },
-    "preview":   { "cache": false, "continuous": true }
+    "test":      { "cache": true }
   },
-  "analytics": true
+  "analytics": true,
+  "plugins": ["@nx/vite/plugin"]
 }
 ```
+
+`targetDefaults.build` and `targetDefaults.typecheck` are still doing work for **all four**
+projects: they're the only source of metadata for the libs' bare `tsc` scripts, and the only
+source of `inputs` for the apps (the vite plugin sets `cache` and `outputs` but not `inputs`).
+Adding `@nx/js` would let both entries go away. `dev`/`preview` defaults were deleted — the
+plugin sets `continuous: true` on `serve`/`dev`/`preview` itself. See §0 for the reasoning.
 
 Root `package.json` has `"nx": { "includedScripts": [] }` so the root's own scripts do **not**
 become Nx targets (otherwise `nx run-many -t build` would run `nx run-many -t build` recursively).
@@ -51,12 +174,24 @@ become Nx targets (otherwise `nx run-many -t build` would run `nx run-many -t bu
 
 | Scenario | Result |
 |---|---|
-| `nx build @nx-demo/fleming`, cold | 3.5s, 3 tasks ("and 2 tasks it depends on") |
-| same, warm | 80ms, `3/3 cache hit (100%)` |
-| `nx run-many -t build` | 4 tasks (root excluded) |
+| `nx run-many -t build`, cold | **1.6s** for 4 projects |
+| same, warm | **48ms**, `4/4 cache hit (100%)` |
+| `nx build @nx-demo/fleming` | "and 2 tasks it depends on" — lib builds ordered first |
+| wipe all `dist/`, rebuild fleming | `3/3 cache hit` **and `dist/` restored from cache** — outputs are declared correctly |
+| `nx run-many -t typecheck` | "4 projects and 2 tasks they depend on" (`^build` pulls in lib builds) |
 | add `packages/design/README.md` | `4/4 cache hit` — nothing rebuilt (`production` excludes `*.md`) |
 | edit `packages/design/src/Button.tsx` | `1/4 cache hit` — design + both apps rebuilt, scripts untouched |
+| `nx show projects --affected --files=packages/design/src/Button.tsx` | `["@nx-demo/design","@nx-demo/fleming","@nx-demo/florey"]` |
 | without `dependsOn: ["^build"]` | `nx build @nx-demo/fleming` **fails** — `design/dist` missing |
+
+Cold-build history, same 4 projects, as a record of what each change bought:
+
+| Setup | Cold | Notes |
+|---|---|---|
+| npm scripts only, no `dependsOn` | — | `nx build @nx-demo/fleming` **failed** |
+| npm scripts + `targetDefaults` | 3.5s | working baseline |
+| `@nx/vite` added, scripts left in place | **7.1s** | double layer, nested Nx processes |
+| `@nx/vite`, scripts deleted | **1.6s** | current — the npm-script spawn layer is gone |
 
 ---
 
@@ -182,26 +317,44 @@ required for projects that aren't npm packages at all.
 
 ## 4. Layers not yet adopted
 
-### 4.1 Inference plugins
+### 4.1 Inference plugins — ✅ adopted for the apps
 
 ```bash
-npx nx add @nx/vite      # infers build/preview/test from vite.config.ts
-npx nx add @nx/js        # tsc/swc library targets
-npx nx add @nx/eslint    # lint targets + module boundary rules
-npx nx add @nx/react     # React generators
+npx nx add @nx/vite      # DONE — infers build/serve/preview/typecheck from vite.config.ts
+npx nx add @nx/js        # not yet — would cover the two tsc libs
+npx nx add @nx/eslint    # not yet — lint targets + module boundary rules
+npx nx add @nx/react     # not yet — React generators
 ```
 
 Plugins read your tool configs and **derive** targets with correct `inputs`/`outputs`
-automatically — most of `targetDefaults` and most npm scripts become unnecessary.
+automatically. Registered under `plugins` in `nx.json`; each entry's `options` object renames
+the inferred targets. Kill switch: `"useInferencePlugins": false`.
 
-- **Gain:** far less config, correct cache keys for free, generators.
-- **Cost:** targets become invisible in the filesystem; you inspect them with
-  `nx show project <p> --json`. Debugging "where did this target come from" is harder.
-- Registered under `plugins` in `nx.json`; each entry takes an `options` object mapping
-  inferred target names, e.g. `{ "plugin": "@nx/vite/plugin", "options": { "buildTargetName": "build" } }`.
-- Kill switch: `"useInferencePlugins": false` in `nx.json`.
+- **Gain:** less config, correct cache keys for free, and it skips the `npm run` spawn layer
+  (3.5s → 1.6s cold here).
+- **Cost:** targets are invisible in the filesystem. `nx show project <p> --json` is the only
+  way to see them. "Where did this target come from?" gets harder.
 
-The current explicit setup is the opposite end of that spectrum — more verbose, more legible.
+#### ⚠️ The adoption trap (hit this once, cost an hour)
+
+`nx add @nx/vite` **will not delete your existing npm scripts**, and it refuses to shadow them.
+Because the apps had scripts named `build`/`dev`/`preview`/`typecheck`, the init generator:
+
+1. renamed its own inferred targets out of the way → `vite:build`, `vite:dev`, `vite:preview`,
+   `vite:typecheck`
+2. rewrote the npm scripts to delegate into them → `"build": "nx vite:build"`
+
+Result: **12 targets per app** in two parallel layers, and `nx build` spawning a *nested Nx
+process* (two banners, two cache reports, one build). Cold build went 3.5s → **7.1s**.
+
+It also installed `vite@^8` at the root while the apps still pinned `^7`, leaving two Vite
+majors resolvable depending on cwd, plus `@nx/web` (for `serve-static`) and `jiti` (to load
+`vite.config.ts`).
+
+**Fix / how to do it right next time:** delete the npm scripts from the package's
+`package.json` *first*, then run `nx add`. No collision → no prefixes → no delegation layer.
+To repair after the fact: remove the scripts, rename the plugin's target options back to plain
+names, align the tool version, and delete any `targetDefaults` entries the plugin now covers.
 
 ### 4.2 Remote caching
 
@@ -350,12 +503,19 @@ Powerpack. `conformance` runs custom workspace rules (naming, structure); `owner
    opt out — there's no `NX_*ANALYTICS*` env var in `node_modules/nx/src`.
 8. **`.nx/installation/` and `.nx/nxw.js`** are orphans from the first `nx init` attempt
    (standalone mode). Safe to `rm -rf`.
+9. **`nx add <plugin>` collides with same-named npm scripts** — see §4.1. Delete the scripts
+   before adding the plugin, not after.
+10. **Apps no longer have npm scripts.** `npm run build --workspace @nx-demo/fleming` does
+    nothing now; the only entrypoint is `nx build @nx-demo/fleming`. Root `dev:fleming` was
+    updated to `nx serve @nx-demo/fleming` because the inferred serve target is `serve`,
+    not `dev` (both exist — `dev` is an alias the plugin also creates).
 
 ---
 
 ## 6. Suggested next steps
 
 1. `git add -A && git commit -m "initial commit"` — unlocks `nx affected`.
-2. Tags + `enforce-module-boundaries` (§4.3) — cheapest thing with visible payoff.
-3. `nx release` with `projectsRelationship` (§4.4) — the versioning decision.
-4. `npx nx add @nx/vite` (§4.1) — only if you want to see inference replace the explicit config.
+2. `npx nx add @nx/js` (§4.1) — covers the two tsc libs, would let both remaining
+   `targetDefaults` entries go away. **Delete the libs' npm scripts first.**
+3. Tags + `enforce-module-boundaries` (§4.3) — cheapest thing with visible payoff.
+4. `nx release` with `projectsRelationship` (§4.4) — the versioning decision.
