@@ -110,6 +110,85 @@ otherwise use the string shorthand:
 Editing `nx.json` invalidates **every** cached task in the workspace. A `0/4 cache hit`
 immediately after a config change is expected, not a bug.
 
+### 0.6 Keeping npm scripts alongside inferred targets
+
+Having npm scripts is fine. The thing that breaks is letting Nx turn a script into a **second
+target with the same name as an inferred one** — that's what produced the `vite:build` mess.
+`includedScripts` is the decoupler:
+
+```jsonc
+// apps/fleming/package.json
+"scripts": {                   // for humans; each one delegates into Nx
+  "dev": "nx serve",
+  "build": "nx build",
+  "preview": "nx preview",
+  "typecheck": "nx typecheck"
+},
+"nx": { "includedScripts": [] }   // ...and Nx ignores them, so no duplicate targets
+```
+
+`nx build` with **no project argument** resolves the project from cwd, so the same script works
+in every package. It also honours `dependsOn`, which is why delegating beats duplicating:
+
+```
+$ cd apps/fleming && npx nx build
+NX  Successfully ran target build for project @nx-demo/fleming and 2 tasks it depends on
+```
+
+**Delegate (`"build": "nx build"`) vs duplicate (`"build": "vite build"`):**
+
+| | Delegate | Duplicate |
+|---|---|---|
+| Caching | ✅ | ❌ |
+| Builds dependencies first | ✅ | ❌ fails if libs unbuilt |
+| Single source of truth | ✅ | ❌ drifts from the inferred target |
+| Works without Nx | ❌ | ✅ |
+
+Delegating is the right default here. `nx` is a devDependency, so it's always present.
+
+Verified end state — same 8 targets, no duplicates, and **one** Nx banner per run
+(nesting would show two):
+
+```
+$ npm run build --workspace @nx-demo/fleming      # → nx build → vite build
+$ npm start --workspace @nx-demo/scripts          # → nx start → builds, then runs CLI
+$ npm run build                                   # root → nx run-many -t build → 4 projects
+```
+
+`npm run build --workspaces` still works but spawns **4 serial Nx processes** — use the root
+`npm run build` (`nx run-many -t build`) instead, which parallelises.
+
+#### Hand-written targets run from the workspace root
+
+`@nx-demo/scripts`'s `start` is the one hand-written target in the repo — the third source of
+targets from §0. It needs an explicit `cwd`, unlike an npm script:
+
+```json
+"nx": {
+  "includedScripts": [],
+  "targets": {
+    "start": {
+      "executor": "nx:run-commands",
+      "options": { "command": "node dist/cli.js", "cwd": "{projectRoot}" },
+      "dependsOn": ["build"],
+      "cache": false
+    }
+  }
+}
+```
+
+Without `"cwd": "{projectRoot}"` it fails, because `nx:run-commands` defaults to the workspace
+root:
+
+```
+Error: Cannot find module '/Users/…/nx-demo/dist/cli.js'
+```
+
+The `dependsOn: ["build"]` (no `^`) means *this project's own build* — so `npm start` on a clean
+checkout builds first instead of failing. Note `{ "command": "…" }` as a bare target property is
+shorthand that gives you no place to put `cwd`; use the explicit `executor` + `options` form when
+you need one.
+
 ---
 
 ## 1. Current state
@@ -128,15 +207,17 @@ Dependency edges are `"type": "static"` — Nx derives them by **parsing imports
 `package.json` `dependencies`. The manifests can drift; the graph stays correct.
 
 **All four projects** get their targets *inferred* by `@nx/vite/plugin` from their own
-`vite.config.ts`. No `project.json` files anywhere, and only one npm script left in the
-workspace (`@nx-demo/scripts`'s `start`).
+`vite.config.ts`. No `project.json` files anywhere.
 
 | Project | Targets | Source |
 |---|---|---|
 | `@nx-demo/design` | `build`, `serve`, `dev`, `preview`, `serve-static`, `typecheck`, `build-deps`, `watch-deps` | inferred by `@nx/vite/plugin` |
-| `@nx-demo/scripts` | same 8, plus `start` | inferred, plus one npm script |
+| `@nx-demo/scripts` | same 8, plus `start` | inferred, plus one hand-written target |
 | `@nx-demo/fleming` | same 8 | inferred |
 | `@nx-demo/florey` | same 8 | inferred |
+
+Every project **also has npm scripts** that delegate into Nx, so `npm run build` /
+`npm start` work for anyone who doesn't know Nx — see §0.6.
 
 Uniform across all four:
 
@@ -220,9 +301,10 @@ Cold-build history, same 4 projects, as a record of what each change bought:
 | npm scripts + `targetDefaults` | 3.5s | working baseline, tsc for libs |
 | `@nx/vite` added, scripts left in place | **7.1s** | double layer, nested Nx processes |
 | `@nx/vite` on apps, scripts deleted | **1.6s** | npm-script spawn layer gone |
-| `@nx/vite` on all four (libs in lib mode) | **4.1s** | current; `vite-plugin-dts` costs more than bare tsc |
+| `@nx/vite` on all four (libs in lib mode) | **1.4–4.1s** | current; cold timings vary a lot run-to-run once `vite-plugin-dts` is in play |
 
-Warm is **203ms / 4-of-4 hit** regardless — the cold number only matters on a cache miss.
+Warm is **67–203ms / 4-of-4 hit** regardless — the cold number only matters on a cache miss.
+Cold numbers here are single unrepeated runs on one machine; treat them as rough, not benchmarks.
 
 ---
 
@@ -521,7 +603,8 @@ Powerpack. `conformance` runs custom workspace rules (naming, structure); `owner
    5 tasks, one of which was `npm run build --workspaces` — the whole build again, uncached.
 3. **`npm run build --workspaces` isn't topologically ordered.** It follows the declaration
    order of the `workspaces` array. It only worked because `packages/*` precedes `apps/*`.
-   Nx's `dependsOn: ["^build"]` is what actually makes ordering correct.
+   Nx's `dependsOn: ["^build"]` is what actually makes ordering correct. (Moot now that the
+   scripts delegate to `nx`, but it's why the root script is `nx run-many` and not `--workspaces`.)
 4. **The `nx-demo-stamp` bin symlink needs a second `npm install`.** On a fresh clone,
    `dist/cli.js` doesn't exist during the first install, so npm skips the link. Order:
    `npm install && npx nx run-many -t build && npm install`.

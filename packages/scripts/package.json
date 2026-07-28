@@ -16,7 +16,23 @@
   },
   "files": ["dist"],
   "scripts": {
-    "start": "node dist/cli.js"
+    "build": "nx build",
+    "typecheck": "nx typecheck",
+    "start": "nx start"
+  },
+  "nx": {
+    "includedScripts": [],
+    "targets": {
+      "start": {
+        "executor": "nx:run-commands",
+        "options": {
+          "command": "node dist/cli.js",
+          "cwd": "{projectRoot}"
+        },
+        "dependsOn": ["build"],
+        "cache": false
+      }
+    }
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

@@ -12,6 +12,13 @@
     }
   },
   "files": ["dist"],
+  "scripts": {
+    "build": "nx build",
+    "typecheck": "nx typecheck"
+  },
+  "nx": {
+    "includedScripts": []
+  },
   "peerDependencies": {
     "react": "^19.0.0"
   },
