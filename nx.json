@@ -16,27 +16,11 @@
   },
   "targetDefaults": {
     "build": {
-      "dependsOn": [
-        "^build"
-      ],
-      "inputs": [
-        "production",
-        "^production"
-      ],
-      "outputs": [
-        "{projectRoot}/dist"
-      ],
-      "cache": true
+      "inputs": ["production", "^production"]
     },
     "typecheck": {
-      "dependsOn": [
-        "^build"
-      ],
-      "inputs": [
-        "default",
-        "^production"
-      ],
-      "cache": true
+      "dependsOn": ["^build"],
+      "inputs": ["default", "^production"]
     },
     "test": {
       "cache": true

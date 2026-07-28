@@ -127,16 +127,28 @@ immediately after a config change is expected, not a bug.
 Dependency edges are `"type": "static"` — Nx derives them by **parsing imports**, not from
 `package.json` `dependencies`. The manifests can drift; the graph stays correct.
 
-**Libs** get their targets from npm scripts via the `nx:run-script` executor (plain `tsc`).
-**Apps** have no npm scripts at all — their targets are *inferred* by `@nx/vite/plugin` from
-`vite.config.ts`. No `project.json` files anywhere.
+**All four projects** get their targets *inferred* by `@nx/vite/plugin` from their own
+`vite.config.ts`. No `project.json` files anywhere, and only one npm script left in the
+workspace (`@nx-demo/scripts`'s `start`).
 
 | Project | Targets | Source |
 |---|---|---|
-| `@nx-demo/design` | `build`, `typecheck` | npm scripts + `targetDefaults` |
-| `@nx-demo/scripts` | `build`, `typecheck`, `start` | npm scripts + `targetDefaults` |
-| `@nx-demo/fleming` | `build`, `serve`, `dev`, `preview`, `serve-static`, `typecheck`, `build-deps`, `watch-deps` | inferred by `@nx/vite/plugin` |
-| `@nx-demo/florey` | same 8 | inferred by `@nx/vite/plugin` |
+| `@nx-demo/design` | `build`, `serve`, `dev`, `preview`, `serve-static`, `typecheck`, `build-deps`, `watch-deps` | inferred by `@nx/vite/plugin` |
+| `@nx-demo/scripts` | same 8, plus `start` | inferred, plus one npm script |
+| `@nx-demo/fleming` | same 8 | inferred |
+| `@nx-demo/florey` | same 8 | inferred |
+
+Uniform across all four:
+
+```
+build      → vite build                        (vite v8.1.5)
+typecheck  → tsc --noEmit -p tsconfig.json
+```
+
+The libs build in **Vite library mode**; `vite-plugin-dts` emits the `.d.ts` files that the apps
+typecheck against. Note the libs also pick up meaningless `serve`/`dev`/`preview`/`serve-static`
+targets — the plugin creates those unconditionally. Harmless; scope the plugin with
+`include`/`exclude` globs on its registration entry if the noise ever matters.
 
 ### `nx.json`
 
@@ -151,9 +163,8 @@ Dependency edges are `"type": "static"` — Nx derives them by **parsing imports
     "sharedGlobals": ["{workspaceRoot}/tsconfig.base.json"]
   },
   "targetDefaults": {
-    "build":     { "dependsOn": ["^build"], "inputs": ["production", "^production"],
-                   "outputs": ["{projectRoot}/dist"], "cache": true },
-    "typecheck": { "dependsOn": ["^build"], "inputs": ["default", "^production"], "cache": true },
+    "build":     { "inputs": ["production", "^production"] },
+    "typecheck": { "dependsOn": ["^build"], "inputs": ["default", "^production"] },
     "test":      { "cache": true }
   },
   "analytics": true,
@@ -161,11 +172,28 @@ Dependency edges are `"type": "static"` — Nx derives them by **parsing imports
 }
 ```
 
-`targetDefaults.build` and `targetDefaults.typecheck` are still doing work for **all four**
-projects: they're the only source of metadata for the libs' bare `tsc` scripts, and the only
-source of `inputs` for the apps (the vite plugin sets `cache` and `outputs` but not `inputs`).
-Adding `@nx/js` would let both entries go away. `dev`/`preview` defaults were deleted — the
-plugin sets `continuous: true` on `serve`/`dev`/`preview` itself. See §0 for the reasoning.
+`targetDefaults` is now down to exactly what the plugin does **not** provide. Measured, not
+guessed — with the entries removed, `nx show project` reports:
+
+| Property | `build` | `typecheck` |
+|---|---|---|
+| `cache` | ✅ plugin sets `true` | ✅ plugin sets `true` |
+| `outputs` | ✅ plugin sets `["{projectRoot}/dist"]` | n/a |
+| `dependsOn` | ✅ plugin sets `["^build"]` | ❌ **plugin sets nothing** |
+| `inputs` | ❌ **plugin sets nothing** | ❌ **plugin sets nothing** |
+
+So `inputs` on both, and `dependsOn` on `typecheck` only. Dropping
+`typecheck.dependsOn` breaks the build — verified:
+
+```
+$ rm -rf packages/*/dist && npx nx typecheck @nx-demo/fleming
+src/App.tsx(1,24): error TS2307: Cannot find module '@nx-demo/design' or its
+                                 corresponding type declarations.
+```
+
+Because the apps typecheck against the libs' **emitted `.d.ts`**, the libs must be built first.
+`dev`/`preview` defaults were deleted earlier — the plugin sets `continuous: true` itself.
+See §0 for how `targetDefaults` resolution works.
 
 Root `package.json` has `"nx": { "includedScripts": [] }` so the root's own scripts do **not**
 become Nx targets (otherwise `nx run-many -t build` would run `nx run-many -t build` recursively).
@@ -189,9 +217,12 @@ Cold-build history, same 4 projects, as a record of what each change bought:
 | Setup | Cold | Notes |
 |---|---|---|
 | npm scripts only, no `dependsOn` | — | `nx build @nx-demo/fleming` **failed** |
-| npm scripts + `targetDefaults` | 3.5s | working baseline |
+| npm scripts + `targetDefaults` | 3.5s | working baseline, tsc for libs |
 | `@nx/vite` added, scripts left in place | **7.1s** | double layer, nested Nx processes |
-| `@nx/vite`, scripts deleted | **1.6s** | current — the npm-script spawn layer is gone |
+| `@nx/vite` on apps, scripts deleted | **1.6s** | npm-script spawn layer gone |
+| `@nx/vite` on all four (libs in lib mode) | **4.1s** | current; `vite-plugin-dts` costs more than bare tsc |
+
+Warm is **203ms / 4-of-4 hit** regardless — the cold number only matters on a cache miss.
 
 ---
 
@@ -493,7 +524,17 @@ Powerpack. `conformance` runs custom workspace rules (naming, structure); `owner
    Nx's `dependsOn: ["^build"]` is what actually makes ordering correct.
 4. **The `nx-demo-stamp` bin symlink needs a second `npm install`.** On a fresh clone,
    `dist/cli.js` doesn't exist during the first install, so npm skips the link. Order:
-   `npm install && npm run build && npm install`.
+   `npm install && npx nx run-many -t build && npm install`.
+4b. **Vite writes `bin` output as mode 644 → `Permission denied`.** tsc had the same problem, but
+   npm's install-time bin linking papered over it; once Vite regenerates the file on every build
+   the exec bit is lost again. Fixed with a 10-line inline Vite plugin
+   (`nx-demo:chmod-cli` in `packages/scripts/vite.config.ts`) that chmods `0o755` in
+   `writeBundle`. The Nx cache **does** preserve file modes on restore — verified: wipe `dist`,
+   rebuild from a 1/1 cache hit, `cli.js` comes back `-rwxr-xr-x`.
+4c. **The CLI shebang comes from a rollup `banner`, not the source file.** It's emitted only for
+   the `cli` chunk (`banner: (chunk) => chunk.name === 'cli' ? '#!/usr/bin/env node' : ''`) so
+   the library entry stays clean. Verified `dist/index.js` starts with `//#region src/index.ts`,
+   not a shebang.
 5. **Libs ship built `dist/`**, so apps can't build until libs are built. That's the whole
    reason `dependsOn` matters here. Pointing lib `main` at `src/index.ts` would remove the
    constraint but make the packages bundler-only.
@@ -515,7 +556,8 @@ Powerpack. `conformance` runs custom workspace rules (naming, structure); `owner
 ## 6. Suggested next steps
 
 1. `git add -A && git commit -m "initial commit"` — unlocks `nx affected`.
-2. `npx nx add @nx/js` (§4.1) — covers the two tsc libs, would let both remaining
-   `targetDefaults` entries go away. **Delete the libs' npm scripts first.**
-3. Tags + `enforce-module-boundaries` (§4.3) — cheapest thing with visible payoff.
-4. `nx release` with `projectsRelationship` (§4.4) — the versioning decision.
+2. Tags + `enforce-module-boundaries` (§4.3) — cheapest thing with visible payoff.
+3. `nx release` with `projectsRelationship` (§4.4) — the versioning decision.
+4. TS project references + `nx sync` (§4.5) — would let the apps typecheck against lib
+   **source** instead of emitted `.d.ts`, which removes the `typecheck.dependsOn: ["^build"]`
+   requirement and the `vite-plugin-dts` round-trip.
