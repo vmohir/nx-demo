@@ -1,0 +1,29 @@
+{
+  "name": "nx-demo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "",
+  "main": "index.js",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "nx run-many -t build",
+    "typecheck": "nx run-many -t typecheck",
+    "affected:build": "nx affected -t build",
+    "affected:typecheck": "nx affected -t typecheck",
+    "dev:fleming": "nx dev @nx-demo/fleming",
+    "dev:florey": "nx dev @nx-demo/florey",
+    "graph": "nx graph"
+  },
+  "author": "",
+  "license": "ISC",
+  "devDependencies": {
+    "nx": "23.1.0",
+    "typescript": "^5.7.0"
+  },
+  "nx": {
+    "includedScripts": []
+  }
+}
