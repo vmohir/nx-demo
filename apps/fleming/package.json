@@ -10,7 +10,8 @@
     "typecheck": "nx typecheck"
   },
   "nx": {
-    "includedScripts": []
+    "includedScripts": [],
+    "tags": ["type:app", "scope:fleming"]
   },
   "dependencies": {
     "@nx-demo/design": "*",

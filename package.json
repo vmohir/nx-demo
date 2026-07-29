@@ -11,8 +11,10 @@
   "scripts": {
     "build": "nx run-many -t build",
     "typecheck": "nx run-many -t typecheck",
+    "lint": "nx run-many -t lint",
     "affected:build": "nx affected -t build",
     "affected:typecheck": "nx affected -t typecheck",
+    "affected:lint": "nx affected -t lint",
     "dev:fleming": "nx serve @nx-demo/fleming",
     "dev:florey": "nx serve @nx-demo/florey",
     "graph": "nx graph"
@@ -20,11 +22,15 @@
   "author": "",
   "license": "ISC",
   "devDependencies": {
+    "@nx/eslint": "^23.1.0",
+    "@nx/eslint-plugin": "^23.1.0",
     "@nx/vite": "^23.1.0",
     "@nx/web": "23.1.0",
+    "eslint": "^9.8.0",
     "jiti": "2.4.2",
     "nx": "23.1.0",
     "typescript": "^5.7.0",
+    "typescript-eslint": "^8.65.0",
     "vite": "^8.0.0"
   },
   "nx": {

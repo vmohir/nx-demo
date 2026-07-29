@@ -209,12 +209,14 @@ Dependency edges are `"type": "static"` — Nx derives them by **parsing imports
 **All four projects** get their targets *inferred* by `@nx/vite/plugin` from their own
 `vite.config.ts`. No `project.json` files anywhere.
 
-| Project | Targets | Source |
-|---|---|---|
-| `@nx-demo/design` | `build`, `serve`, `dev`, `preview`, `serve-static`, `typecheck`, `build-deps`, `watch-deps` | inferred by `@nx/vite/plugin` |
-| `@nx-demo/scripts` | same 8, plus `start` | inferred, plus one hand-written target |
-| `@nx-demo/fleming` | same 8 | inferred |
-| `@nx-demo/florey` | same 8 | inferred |
+| Project | Tags | Targets | Source |
+|---|---|---|---|
+| `@nx-demo/design` | `type:lib`, `scope:shared` | `build`, `serve`, `dev`, `preview`, `serve-static`, `typecheck`, `build-deps`, `watch-deps`, `lint` | inferred by `@nx/vite/plugin` + `@nx/eslint/plugin` |
+| `@nx-demo/scripts` | `type:lib`, `scope:shared` | same 9, plus `start` | inferred, plus one hand-written target |
+| `@nx-demo/fleming` | `type:app`, `scope:fleming` | same 9 | inferred |
+| `@nx-demo/florey` | `type:app`, `scope:florey` | same 9 | inferred |
+
+(Nx also auto-adds an `npm:private` tag to each, from `"private": true`.)
 
 Every project **also has npm scripts** that delegate into Nx, so `npm run build` /
 `npm start` work for anyone who doesn't know Nx — see §0.6.
@@ -224,6 +226,7 @@ Uniform across all four:
 ```
 build      → vite build                        (vite v8.1.5)
 typecheck  → tsc --noEmit -p tsconfig.json
+lint       → eslint .                          (eslint 9.39.5)
 ```
 
 The libs build in **Vite library mode**; `vite-plugin-dts` emits the `.d.ts` files that the apps
@@ -240,7 +243,8 @@ targets — the plugin creates those unconditionally. Harmless; scope the plugin
     "default": ["{projectRoot}/**/*", "sharedGlobals"],
     "production": ["default", "!{projectRoot}/**/*.md",
                    "!{projectRoot}/**/?(*.)+(spec|test).[jt]s?(x)?(.snap)",
-                   "!{projectRoot}/tsconfig.spec.json", "!{projectRoot}/src/test-setup.[jt]s"],
+                   "!{projectRoot}/tsconfig.spec.json", "!{projectRoot}/src/test-setup.[jt]s",
+                   "!{projectRoot}/.eslintrc.json", "!{projectRoot}/eslint.config.mjs"],
     "sharedGlobals": ["{workspaceRoot}/tsconfig.base.json"]
   },
   "targetDefaults": {
@@ -249,19 +253,35 @@ targets — the plugin creates those unconditionally. Harmless; scope the plugin
     "test":      { "cache": true }
   },
   "analytics": true,
-  "plugins": ["@nx/vite/plugin"]
+  "plugins": ["@nx/vite/plugin", "@nx/eslint/plugin"]
 }
 ```
 
-`targetDefaults` is now down to exactly what the plugin does **not** provide. Measured, not
+(The two `production` exclusions for eslint configs were added by `nx add @nx/eslint`.)
+
+`nx add @nx/eslint` originally wrote the eslint plugin in object form with
+`"options": { "targetName": "lint" }`. That was redundant — `plugin.js:329` reads
+`options?.targetName ?? 'lint'`, so `lint` is already the default. Removing it produced a
+byte-identical `lint` target. Same lesson as the `*TargetName` block `nx add @nx/vite` wrote
+(§4.1): **generators write their defaults out explicitly; check before believing an option is
+load-bearing.** Use the object form only to override — a name collision, or `include`/`exclude`
+globs to scope which projects a plugin applies to.
+
+`targetDefaults` is down to exactly what the plugins do **not** provide. Measured, not
 guessed — with the entries removed, `nx show project` reports:
 
-| Property | `build` | `typecheck` |
-|---|---|---|
-| `cache` | ✅ plugin sets `true` | ✅ plugin sets `true` |
-| `outputs` | ✅ plugin sets `["{projectRoot}/dist"]` | n/a |
-| `dependsOn` | ✅ plugin sets `["^build"]` | ❌ **plugin sets nothing** |
-| `inputs` | ❌ **plugin sets nothing** | ❌ **plugin sets nothing** |
+| Property | `build` (@nx/vite) | `typecheck` (@nx/vite) | `lint` (@nx/eslint) |
+|---|---|---|---|
+| `cache` | ✅ `true` | ✅ `true` | ✅ `true` |
+| `outputs` | ✅ `["{projectRoot}/dist"]` | n/a | ✅ `["{options.outputFile}"]` |
+| `dependsOn` | ✅ `["^build"]` | ❌ **nothing** | n/a |
+| `inputs` | ❌ **nothing** | ❌ **nothing** | ✅ **sets its own** |
+
+Note the contrast: `@nx/eslint/plugin` **does** supply `inputs` — including
+`{workspaceRoot}/eslint.config.mjs`, `{workspaceRoot}/tools/eslint-rules/**/*` and
+`{ "externalDependencies": ["eslint"] }` — so `lint` needs no `targetDefaults` entry at all.
+Editing the root ESLint config or bumping the `eslint` package correctly invalidates every
+project's lint cache.
 
 So `inputs` on both, and `dependsOn` on `typecheck` only. Dropping
 `typecheck.dependsOn` breaks the build — verified:
@@ -318,7 +338,7 @@ npx nx run <project>:<target>             # long form
 npx nx run <project>:<target>:<config>    # with a named configuration
 
 npx nx run-many -t build                  # every project with a build target
-npx nx run-many -t build typecheck        # several targets
+npx nx run-many -t build typecheck lint   # several targets
 npx nx run-many -t build -p '@nx-demo/*'  # glob project filter
 npx nx run-many -t build --exclude=@nx-demo/florey
 npx nx run-many -t build --parallel=5     # default 3
@@ -485,33 +505,93 @@ Shares the cache across machines and CI. Options:
 
 Auth in CI is via `NX_CLOUD_ACCESS_TOKEN`. Use a **read-only** token for fork PRs.
 
-### 4.3 Tags + module boundaries
+### 4.3 Tags + module boundaries — ✅ adopted
 
-Fastest thing to feel with four projects. Tag each package:
-
-```json
-// packages/design/package.json
-"nx": { "tags": ["type:lib", "scope:design"] }
-// apps/fleming/package.json
-"nx": { "tags": ["type:app", "scope:fleming"] }
+```bash
+npx nx add @nx/eslint                              # plugin + eslint 9, registers the lint target
+npm i -D @nx/eslint-plugin typescript-eslint       # the RULE lives in @nx/eslint-plugin
 ```
 
-Then with `@nx/eslint-plugin`:
+`nx add @nx/eslint` gives you `lint` targets but **not** the boundary rule — that ships in the
+separate `@nx/eslint-plugin` package, and it wrote no ESLint config at all. Both were added by
+hand. It also wrote a redundant `"options": { "targetName": "lint" }` on the plugin entry, since
+removed — see §1.
 
-```jsonc
-"@nx/enforce-module-boundaries": ["error", {
-  "depConstraints": [
-    { "sourceTag": "type:app", "onlyDependOnLibsWithTags": ["type:lib"] },
-    { "sourceTag": "type:lib", "onlyDependOnLibsWithTags": ["type:lib"] },
-    { "sourceTag": "scope:fleming", "onlyDependOnLibsWithTags": ["scope:fleming", "scope:design"] }
-  ]
-}]
+#### The tag scheme
+
+Two orthogonal axes. `type:` is the layer, `scope:` is the owner.
+
+| Project | Tags |
+|---|---|
+| `@nx-demo/design` | `type:lib`, `scope:shared` |
+| `@nx-demo/scripts` | `type:lib`, `scope:shared` |
+| `@nx-demo/fleming` | `type:app`, `scope:fleming` |
+| `@nx-demo/florey` | `type:app`, `scope:florey` |
+
+Set via `"nx": { "tags": [...] }` in each `package.json` (or `project.json`).
+
+#### The rule — root `eslint.config.mjs`
+
+```js
+import nx from '@nx/eslint-plugin';
+
+export default [
+  ...nx.configs['flat/base'],
+  ...nx.configs['flat/typescript'],
+  ...nx.configs['flat/javascript'],
+  { ignores: ['**/dist', '**/out-tsc', '**/node_modules', '**/.nx'] },
+  {
+    files: ['**/*.ts', '**/*.tsx', '**/*.js', '**/*.jsx', '**/*.mjs'],
+    rules: {
+      '@nx/enforce-module-boundaries': ['error', {
+        enforceBuildableLibDependency: true,
+        allow: [],
+        depConstraints: [
+          { sourceTag: 'type:app',      onlyDependOnLibsWithTags: ['type:lib'] },
+          { sourceTag: 'type:lib',      onlyDependOnLibsWithTags: ['type:lib'] },
+          { sourceTag: 'scope:fleming', onlyDependOnLibsWithTags: ['scope:fleming', 'scope:shared'] },
+          { sourceTag: 'scope:florey',  onlyDependOnLibsWithTags: ['scope:florey', 'scope:shared'] },
+          { sourceTag: 'scope:shared',  onlyDependOnLibsWithTags: ['scope:shared'] },
+        ],
+      }],
+    },
+  },
+];
 ```
 
-An app importing another app, or a lib importing an app, becomes a **lint error** instead of a
-code review comment. Other constraint keys: `notDependOnLibsWithTags`,
-`allowedExternalImports`, `bannedExternalImports`, `banTransitiveDependencies`.
-`"*"` matches any tag.
+**Rules AND together.** `fleming` matches both `type:app` and `scope:fleming`, so an import must
+satisfy *both* rules. A project with **no matching sourceTag is unconstrained** — that's why
+forgetting to tag a new project silently exempts it.
+
+Available flat presets from `@nx/eslint-plugin`: `flat/base`, `flat/typescript`,
+`flat/javascript`, `flat/react`, `flat/react-base`, `flat/react-typescript`, `flat/react-jsx`,
+`flat/angular`, `flat/angular-template`.
+
+Other constraint keys: `notDependOnLibsWithTags`, `allowedExternalImports`,
+`bannedExternalImports`, `banTransitiveDependencies`. `"*"` matches any tag.
+
+#### ⚠️ What it actually catches — tested, not assumed
+
+| Violation | Caught? | Message |
+|---|---|---|
+| tag violation via package import (`fleming` → `@nx-demo/design` when disallowed) | ✅ | *A project tagged with "scope:fleming" can only depend on libs tagged with…* |
+| app → app via **relative** path (`../../florey/src/App`) | ✅ | *Projects cannot be imported by a relative or absolute path, and must begin with a npm scope* |
+| lib → app via **relative** path | ✅ | same |
+| app → app via **package name** (`import '@nx-demo/florey'`) | ❌ | **silently passes** |
+| deep import into lib internals (`@nx-demo/design/src/Button`) | ❌ | silently passes |
+
+**Why the two misses:** the rule can only police an import it can map back to a project. The
+apps have no `main`/`exports`/`types` in their `package.json` — they aren't importable packages —
+so `@nx-demo/florey` looks like an unresolvable external specifier and gets skipped. Same for a
+subpath that the lib's `exports` map doesn't expose.
+
+In practice this is acceptable coverage: an app→app dependency can only be *written* as a
+relative path (there's no entry point to import by name), and that form **is** caught. But do not
+assume a green lint proves the graph is clean — confirm with `nx graph`.
+
+Diagnosing "the rule isn't firing": `npx eslint --print-config <file>` shows whether
+`@nx/enforce-module-boundaries` is in effect and with which `depConstraints`. If it's present and
+still silent, the import isn't resolving to a project — not a config problem.
 
 ### 4.4 `nx release`
 
@@ -572,7 +652,7 @@ Minimum viable pipeline:
   with: { fetch-depth: 0 }        # affected needs history
 - uses: nrwl/nx-set-shas@v4       # sets NX_BASE / NX_HEAD (check for a newer major)
 - run: npm ci
-- run: npx nx affected -t typecheck build --parallel=3
+- run: npx nx affected -t lint typecheck build --parallel=3
 ```
 
 Without `nx-set-shas`, do it manually: `--base=origin/master --head=HEAD`.
@@ -638,9 +718,12 @@ Powerpack. `conformance` runs custom workspace rules (naming, structure); `owner
 
 ## 6. Suggested next steps
 
-1. `git add -A && git commit -m "initial commit"` — unlocks `nx affected`.
-2. Tags + `enforce-module-boundaries` (§4.3) — cheapest thing with visible payoff.
-3. `nx release` with `projectsRelationship` (§4.4) — the versioning decision.
+1. `nx release` with `projectsRelationship` (§4.4) — the versioning decision.
+2. Consider raising `@typescript-eslint/no-non-null-assertion` to `error` and fixing the two
+   `document.getElementById('root')!` call sites, or silencing it — it currently warns on every
+   lint run in both apps.
+3. Tighten the `allow: []` escape list only if you hit a legitimate exception; keeping it empty is
+   the stricter default.
 4. TS project references + `nx sync` (§4.5) — would let the apps typecheck against lib
    **source** instead of emitted `.d.ts`, which removes the `typecheck.dependsOn: ["^build"]`
    requirement and the `vite-plugin-dts` round-trip.

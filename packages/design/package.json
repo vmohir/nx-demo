@@ -17,7 +17,8 @@
     "typecheck": "nx typecheck"
   },
   "nx": {
-    "includedScripts": []
+    "includedScripts": [],
+    "tags": ["type:lib", "scope:shared"]
   },
   "peerDependencies": {
     "react": "^19.0.0"
