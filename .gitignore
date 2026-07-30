@@ -2,6 +2,9 @@ node_modules
 dist
 .idea
 
+# local verdaccio registry storage (published tarballs)
+tmp
+
 .nx/installation
 .nx/cache
 .nx/workspace-data

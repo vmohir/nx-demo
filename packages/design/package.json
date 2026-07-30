@@ -1,7 +1,6 @@
 {
   "name": "@nx-demo/design",
-  "version": "0.0.1",
-  "private": true,
+  "version": "3.0.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -11,14 +10,19 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "nx build",
     "typecheck": "nx typecheck"
   },
   "nx": {
     "includedScripts": [],
-    "tags": ["type:lib", "scope:shared"]
+    "tags": [
+      "type:lib",
+      "scope:shared"
+    ]
   },
   "peerDependencies": {
     "react": "^19.0.0"

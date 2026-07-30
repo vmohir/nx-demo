@@ -11,10 +11,13 @@
   },
   "nx": {
     "includedScripts": [],
-    "tags": ["type:app", "scope:florey"]
+    "tags": [
+      "type:app",
+      "scope:florey"
+    ]
   },
   "dependencies": {
-    "@nx-demo/design": "*",
+    "@nx-demo/design": "^2.0.0",
     "@nx-demo/scripts": "*",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

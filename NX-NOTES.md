@@ -593,7 +593,185 @@ Diagnosing "the rule isn't firing": `npx eslint --print-config <file>` shows whe
 `@nx/enforce-module-boundaries` is in effect and with which `depConstraints`. If it's present and
 still silent, the import isn't resolving to a project — not a config problem.
 
-### 4.4 `nx release`
+### 4.4 `nx release` — ✅ adopted for `design` only
+
+#### The resolution rule that makes divergent versions work
+
+**npm links the workspace copy if and only if the local version satisfies the declared range.
+Otherwise it fetches from the registry.** That single rule is the whole mechanism:
+
+| Local `design` | App's range | Resolves to |
+|---|---|---|
+| `2.1.0` | `^2.0.0` | **disk** — root symlink → `packages/design` |
+| `2.1.0` | `^1.0.0` | **registry** — real directory at `apps/<app>/node_modules/@nx-demo/design` |
+
+So a **breaking** bump is what pushes a pinned app onto the registry (its `^1` range stops
+matching), and a **non-breaking** bump keeps it on disk (the range still matches, and it silently
+picks up the new version). It is not the other way round.
+
+#### Option A — implemented and verified end to end
+
+Setup that was required:
+
+```bash
+npm i -D @nx/js@23.1.0        # NOT `nx add` — that runs an init generator that registers
+                              # @nx/js/typescript and breaks typecheck (§5.11)
+# remove "private": true from packages/design/package.json  → nx-release-publish target appears
+npx nx g @nx/js:setup-verdaccio    # creates .verdaccio/config.yml + root project.json
+```
+
+`.npmrc` at the repo root points the scope at the local registry:
+
+```
+@nx-demo:registry=http://localhost:4873
+//localhost:4873/:_authToken=local
+```
+
+The generated `.verdaccio/config.yml` sets `publish: $all`, so no real auth is needed.
+
+**Start the registry — do NOT use the Nx target:**
+
+```bash
+# BROKEN with verdaccio 6: Package subpath './bin/verdaccio' is not defined by "exports"
+#   npx nx local-registry
+# use this instead:
+node node_modules/verdaccio/bin/verdaccio --config .verdaccio/config.yml --listen 4873
+```
+
+The `@nx/js:verdaccio` executor also shells out to `yarn`, which fails if yarn isn't installed.
+
+Release loop:
+
+```bash
+npx nx release version --specifier=major --stage-changes=false --git-commit=false --git-tag=false
+npx nx build @nx-demo/design
+npx nx release publish
+```
+
+(The three `--*=false` flags keep `nx release version` out of your git index and tags. Without
+them it stages the changes; `nx release` proper also commits and tags.)
+
+**Verified across three releases.** Registry holds `1.0.0, 2.0.0, 2.1.0, 3.0.0`;
+fleming declares `^1.0.0`, florey declares `^2.0.0`, and **neither manifest was ever rewritten by
+a release**:
+
+| Local design | fleming `^1.0.0` | florey `^2.0.0` |
+|---|---|---|
+| `2.0.0` | registry 1.0.0 | **disk** 2.0.0 |
+| `2.1.0` (minor) | registry 1.0.0 | **disk** 2.1.0 — picks it up automatically |
+| `3.0.0` (breaking) | registry 1.0.0 | **registry 2.1.0** — falls back, stays on 2.x |
+
+`nx run-many -t build typecheck lint` green across all four in every state.
+
+Note florey lands on **2.1.0, not 2.0.0** — `^2.0.0` means "any 2.x" and 2.1.0 is the highest
+published match. Use `~2.0.0` (2.0.x only) or exact `2.0.0` to pin harder.
+
+#### Why a workspace link is not "locked" to a version
+
+A natural assumption is that `package-lock.json` pins florey to whatever design version it first
+resolved, so a minor bump shouldn't reach it without Nx rewriting something. That is true for a
+**registry** dependency and false for a **workspace link** — they are different kinds of entry:
+
+```
+▸ apps/fleming/node_modules/@nx-demo/design      ← registry dep
+    version : 1.0.0
+    resolved: http://localhost:4873/.../design-1.0.0.tgz
+    link    : false
+      → genuinely pinned; npm won't move off 1.0.0 unless the range stops
+        matching or you run `npm update`.
+
+▸ node_modules/@nx-demo/design                   ← workspace link
+    version : (none)         ←←← no version recorded at all
+    resolved: packages/design
+    link    : true
+      → a pointer to a directory. Nothing to be locked to; it always
+        follows whatever is on disk.
+```
+
+So while florey's range matched the local copy it had **no recorded version**, which is why it
+tracked `2.0.0 → 2.1.0` with no lockfile update and no manifest change. (`nx release version` does
+print `Updating npm lock file` after bumping, so real entries get refreshed too.)
+
+#### What `preserveMatchingDependencyRanges` is actually for
+
+It operates on a different layer than resolution:
+
+| Layer | Meaning | Controlled by |
+|---|---|---|
+| `package.json` range | *policy* — what versions am I compatible with | `preserveMatchingDependencyRanges` |
+| `package-lock.json` | *resolution* — what did I actually install | npm |
+
+The option only rewrites the **declared range**, never the resolution. Its real use case is a
+**published** package depending on another published package. `@acme/ui` declares
+`@acme/core: ^1.2.0`; core releases `1.3.0` containing a function ui now calls:
+
+- **`true`** (default) — ui keeps `^1.2.0`. Minimal churn, but the range now *lies*: a consumer
+  who already has core 1.2.0 installs ui and gets a broken tree.
+- **`false`** — ui's manifest becomes `^1.3.0`, honestly advertising the floor it was built
+  against. More churn, correct metadata.
+
+The trade is **churn vs. honest floors in what you publish**. It is irrelevant to local
+disk-vs-registry resolution, and irrelevant here because the apps aren't in `release.projects` at
+all.
+
+#### Release loop
+
+```bash
+npx nx release version --specifier=minor --stage-changes=false --git-commit=false --git-tag=false
+npx nx build @nx-demo/design && npx nx release publish
+rm -rf apps/*/node_modules && npm install
+```
+
+⚠️ **`npm` does not reliably prune stale nested `node_modules`.** After changing florey's range
+from `^1.0.0` to `^2.0.0`, a phantom `apps/florey/node_modules/@nx-demo/design@1.0.0` survived
+`npm install` even though the lockfile had no entry for it — making it look like the range change
+had no effect. Always `rm -rf apps/*/node_modules` before re-resolving, or trust the lockfile over
+the directory listing.
+
+#### ⚠️ Nx's graph does NOT know about the pin
+
+The project graph is built from **source imports and package names**, not from the installed
+`node_modules` tree. So even though `fleming` consumes `design@1.0.0` from the registry and is
+completely insulated from local `design` edits, Nx still reports:
+
+```
+$ npx nx show projects --affected --files=packages/design/src/Button.tsx
+["@nx-demo/design","@nx-demo/fleming","@nx-demo/florey"]
+```
+
+`fleming` is still listed. Consequences:
+
+1. **`nx affected` over-selects** — `fleming` rebuilds and re-lints on `design` changes it cannot
+   see. Wasteful, but safe.
+2. **`dependsOn: ["^build"]`** builds local `design` before `fleming` for no reason.
+3. **The dangerous one:** if `design@1.0.0` in the registry has a bug, editing local `design` will
+   *not* fix `fleming` — but Nx's graph implies it will. You can "fix" the lib, watch `fleming`
+   rebuild green, and ship the bug. The only real fix is publishing a new `1.x` and moving
+   fleming's range.
+
+This is the concrete cost of option A: you keep the app in the monorepo but lose the guarantee
+that the monorepo is testing what ships.
+
+#### ⚠️ `.npmrc` makes the repo depend on a running registry
+
+With `@nx-demo:registry=http://localhost:4873` committed and any app pinned to a published
+version, **`npm install` fails unless verdaccio is running.** That breaks CI and any fresh clone.
+For anything beyond a local experiment, point the scope at a real registry (npm, GitHub Packages)
+instead of localhost.
+
+#### Distribution options, for reference
+
+| Option | What it takes | Trade-off |
+|---|---|---|
+| **A. Publish design, apps pin ranges** (current) | as above | Real divergence. Pinned app stops testing against HEAD; Nx's graph lies about it |
+| **B. Extract design to its own repo** | separate repo + release cadence | Cleanest expression of independent versioning. Loses atomic cross-project changes |
+| **C. Stay single-version** | revert apps to `"*"`, re-add `private: true` | Both apps track HEAD. Versions/tags/changelogs still produced for external consumers |
+
+**"apps always use latest `scripts`" needs no configuration** — `"@nx-demo/scripts": "*"` plus the
+workspace symlink already means HEAD, and `scripts` keeps `"private": true` so it has no
+`nx-release-publish` target at all. It is structurally unpublishable, not merely excluded.
+
+#### Commands
 
 ```bash
 npx nx release                 # version + changelog + publish, interactive
@@ -605,19 +783,92 @@ npx nx release plan            # create a version-plan file (changeset style)
 npx nx release plan:check      # CI: fail if a PR has no version plan
 ```
 
+#### Current config — design only
+
+```json
+"release": {
+  "projects": ["@nx-demo/design"],
+  "projectsRelationship": "independent",
+  "releaseTag": { "pattern": "{projectName}@{version}" },
+  "version": { "currentVersionResolver": "disk" },
+  "changelog": { "workspaceChangelog": false, "projectChangelogs": true }
+}
+```
+
+`design` is versioned; `scripts` and both apps are not.
+
+**`updateDependents` is left at its default (`"auto"`) deliberately** — because
+`release.projects` already scopes the release to `design` alone, there are no in-scope dependents
+for it to act on. Verified by dry-run at both bump levels: *only*
+`packages/design/package.json` is rewritten, and the apps' ranges are never touched.
+
+Control experiment that proves the scoping is what does it — temporarily adding `fleming` to
+`release.projects` and bumping `design` by a major:
+
+```
+NX  "preserveMatchingDependencyRanges" is enabled for "dependencies" and the new version
+    "^2.0.0" is outside the current range for "@nx-demo/design" in manifest
+    "apps/fleming/package.json". Please update the range before releasing.
+```
+
+So with the apps in scope Nx **refuses** rather than silently migrating a range across a major
+boundary. Three distinct behaviours to keep straight:
+
+| `release.projects` | Bump | Result |
+|---|---|---|
+| design only | minor | design bumped, apps untouched |
+| design only | major | design bumped, apps untouched |
+| design + fleming | major | **hard error**, asks you to update the range by hand |
+
+Relevant defaults: `updateDependents: "auto"`, `preserveMatchingDependencyRanges: true`
+(*"the new version will be '1.2.0' and the current range in dependents is already '^1.0.0',
+therefore the manifest file is not updated"*), `preserveLocalDependencyProtocols: true`.
+
 `release.projectsRelationship` (schema enum: `"fixed" | "independent"`):
 
 | Value | Behaviour |
 |---|---|
 | `"fixed"` (default) | All projects move to one shared version. One changelog, one git tag (`v1.2.0`). Angular-style |
-| `"independent"` | Each project versions on its own. Per-project tags (`@nx-demo/design@1.2.0`). Usually pair with `changelog.projectChangelogs: true` |
+| `"independent"` | Each project versions on its own. Per-project tags (`@nx-demo/design@1.2.0`). Pair with `changelog.projectChangelogs: true` |
 
-Sibling keys under `release`: `projects` (which projects release at all — you'd want to exclude
-the two apps), `groups` (per-group strategies, e.g. libs independent + apps fixed),
-`changelog`, `conventionalCommits`, `git`, `version`, `versionPlans`, `releaseTag`, `docker`.
+Top-level `release` keys (23.1.0 schema): `projects`, `groups`, `changelog`,
+`conventionalCommits`, `projectsRelationship`, `git`, `version`, `versionPlans`, `releaseTag`,
+`docker`. **It is `releaseTag: { pattern }`** — sub-keys `pattern`, `checkAllBranchesWhen`,
+`requireSemver`, `preferDockerVersion`, `strictPreid`. (An earlier revision of these notes said
+`releaseTagPattern`; that key does not exist in 23.1.0.)
 
-Note: all four packages are currently `"private": true`, so nothing would publish until that
-changes — fine if you only want versioning + changelogs.
+`release.version` sub-options: `conventionalCommits`, `git`, `preVersionCommand`,
+`specifierSource` (`prompt | conventional-commits | version-plans`), `manifestRootsToUpdate`,
+`currentVersionResolver` (`registry | disk | git-tag | none`), `currentVersionResolverMetadata`,
+`fallbackCurrentVersionResolver`, `versionPrefix` (`auto | '' | ~ | ^ | =`), `deleteVersionPlans`,
+`updateDependents` (`never | auto | always`), `logUnchangedProjects`,
+`preserveLocalDependencyProtocols`, `preserveMatchingDependencyRanges`,
+`adjustSemverBumpsForZeroMajorVersion`, `applyPreidToDependents`, `versionActions`,
+`versionActionsOptions`.
+
+`release.changelog` sub-options: `workspaceChangelog`, `projectChangelogs`, `automaticFromRef`,
+`git`.
+
+#### ⚠️ Four things that bit during setup
+
+1. **`adjustSemverBumpsForZeroMajorVersion` defaults to `true`.** While a package is on `0.x`,
+   every bump is demoted one level. Verified on `design@0.0.1`:
+   `--specifier=major → 0.1.0`, `--specifier=minor → 0.0.2`. Normal semver only resumes at
+   `1.0.0`. Set it to `false`, or bump design to `1.0.0`, if that surprises you.
+2. **Publishing is blocked twice over.**
+   ```
+   NX  ...matched for publishing but do not have the "nx-release-publish" target:
+   - @nx-demo/design
+   ...caused by either not having a plugin such as "@nx/js" installed,
+      or having "private": true set in your package.json
+   ```
+   Versioning and changelogs work fine on a private package — only `nx release publish` needs
+   `private` removed **and** `@nx/js` installed (or a hand-written `nx-release-publish` target).
+3. **The first changelog needs `--first-release`.** Otherwise:
+   `Unable to determine the previous git tag.` Alternative: set `changelog.automaticFromRef: true`.
+4. **`nx release version` reformats `package.json`.** Nx's JSON writer expands single-line arrays,
+   so `"files": ["dist"]` and `"tags": ["type:lib", "scope:shared"]` become multi-line. Harmless,
+   but it shows up as diff noise on the first release.
 
 ### 4.5 TypeScript project references + `nx sync`
 

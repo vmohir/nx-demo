@@ -40,5 +40,19 @@
     }
   },
   "analytics": true,
+  "release": {
+    "projects": ["@nx-demo/design"],
+    "projectsRelationship": "independent",
+    "releaseTag": {
+      "pattern": "{projectName}@{version}"
+    },
+    "version": {
+      "currentVersionResolver": "disk"
+    },
+    "changelog": {
+      "workspaceChangelog": false,
+      "projectChangelogs": true
+    }
+  },
   "plugins": ["@nx/vite/plugin", "@nx/eslint/plugin"]
 }
