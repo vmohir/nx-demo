@@ -744,13 +744,16 @@ Guard 2 — `packages/design/package.json`, covers **standalone `nx release publ
 ```json
 "nx": {
   "targets": {
-    "nx-release-publish": { "dependsOn": ["build", "^nx-release-publish"] }
+    "nx-release-publish": {
+      "executor": "@nx/js:release-publish",
+      "dependsOn": ["build", "^nx-release-publish"]
+    }
   }
 }
 ```
 
-Keep `^nx-release-publish` in the list — overriding `dependsOn` replaces the inferred value, and
-that entry is what publishes dependencies first.
+**The `executor` line is mandatory — see §5.12.** Omitting it silently breaks publishing entirely.
+Keep `^nx-release-publish` too; that entry is what publishes dependencies before dependents.
 
 With both in place the tarball is correct (verified with `npm pack --dry-run`):
 
@@ -768,9 +771,28 @@ The double build costs nothing — the second is a cache hit.
 
 ```bash
 npx nx release --dry-run --first-release   # interactive; --first-release needed until a tag exists
-npx nx release --first-release             # version → changelog → commit → tag → publish
+npx nx release --yes                       # version → changelog → commit → tag → PUBLISH
 rm -rf apps/*/node_modules && npm install
 ```
+
+⚠️ **`nx release` does not publish unless you say yes.** From its help: *"Create a version and
+release for the workspace, generate a changelog, and **optionally publish** the packages."*
+Versioning, changelog, commit and tag all happen unconditionally; publish sits behind a
+confirmation prompt. Answer it, pass `-y` / `--yes`, or run `nx release publish` afterwards.
+`--skip-publish` answers no for you.
+
+The failure mode is quiet: you end up with a git tag and a bumped `package.json` for a version
+that was never published. Check with:
+
+```bash
+git tag -l | tail -3
+curl -s http://localhost:4873/@nx-demo%2fdesign \
+  | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{const j=JSON.parse(d);console.log(Object.keys(j.versions).join(', '))})"
+```
+
+If a tag exists with no matching registry version, that release didn't publish. You cannot
+re-publish it once `package.json` has moved on — `git checkout <tag>` and publish from there, or
+accept the gap (harmless).
 
 Granular, keeping git untouched:
 
@@ -1017,10 +1039,35 @@ Powerpack. `conformance` runs custom workspace rules (naming, structure); `owner
    (standalone mode). Safe to `rm -rf`.
 9. **`nx add <plugin>` collides with same-named npm scripts** — see §4.1. Delete the scripts
    before adding the plugin, not after.
-10. **Apps no longer have npm scripts.** `npm run build --workspace @nx-demo/fleming` does
-    nothing now; the only entrypoint is `nx build @nx-demo/fleming`. Root `dev:fleming` was
-    updated to `nx serve @nx-demo/fleming` because the inferred serve target is `serve`,
-    not `dev` (both exist — `dev` is an alias the plugin also creates).
+10. **Root `dev:fleming` is `nx serve`, not `nx dev`** — the inferred serve target is `serve`
+    (both exist; `dev` is an alias the plugin also creates). Every project's npm scripts now
+    delegate into Nx — see §0.6.
+11. **`nx release` does not publish unless you confirm.** Version + changelog + commit + tag are
+    unconditional; publish is behind a prompt. Use `--yes`, or `nx release publish` after. A tag
+    with no matching registry version means that release never published — see §4.4.
+12. **🔥 Overriding an inferred target in `package.json` REPLACES it — respecify the `executor`.**
+    Unlike `targetDefaults` (which only fills gaps), a target declared under
+    `"nx": { "targets": {...} }` wins wholesale. Omit `executor` and Nx defaults it to
+    **`nx:noop`** — a target that does nothing and **exits 0**. This was written to add a build
+    dependency to publishing:
+    ```json
+    "nx-release-publish": { "dependsOn": ["build", "^nx-release-publish"] }   // ← BROKEN
+    ```
+    Result: `nx show project` reported `"executor": "nx:noop"`, and two full releases (4.0.0 and
+    4.1.0) versioned, changelogged, committed and tagged — then "published" in **1ms** with a
+    success message while nothing reached the registry. `--skip-nx-cache` didn't help, because
+    caching was never the problem. 4.0.0 is permanently absent from the registry as a result.
+    Fix — name the executor:
+    ```json
+    "nx-release-publish": {
+      "executor": "@nx/js:release-publish",
+      "dependsOn": ["build", "^nx-release-publish"]
+    }
+    ```
+    **Diagnostic:** when a target succeeds suspiciously fast, print its executor with
+    `nx show project <p> --json` *before* suspecting the cache. `nx:noop` is the tell.
+    Note `npm pack --dry-run` does **not** catch this — it exercises npm directly and passes
+    happily while the Nx publish path is dead.
 
 ---
 
