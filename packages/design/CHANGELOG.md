@@ -1,3 +1,7 @@
+## 4.1.0 (2026-07-30)
+
+This was a version bump only for @nx-demo/design to align it with other projects, there were no code changes.
+
 # 4.0.0 (2026-07-30)
 
 ### 🚀 Features
