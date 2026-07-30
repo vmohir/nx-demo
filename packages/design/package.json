@@ -22,7 +22,15 @@
     "tags": [
       "type:lib",
       "scope:shared"
-    ]
+    ],
+    "targets": {
+      "nx-release-publish": {
+        "dependsOn": [
+          "build",
+          "^nx-release-publish"
+        ]
+      }
+    }
   },
   "peerDependencies": {
     "react": "^19.0.0"

@@ -714,12 +714,69 @@ The trade is **churn vs. honest floors in what you publish**. It is irrelevant t
 disk-vs-registry resolution, and irrelevant here because the apps aren't in `release.projects` at
 all.
 
+#### Building before publish — two guards, both needed
+
+`nx-release-publish` is inferred with `dependsOn: ["^nx-release-publish"]` — **not** `build`. Publish
+without a fresh build and it ships whatever is on disk, or nothing at all. Proven: with `dist`
+deleted, `nx release publish` succeeded and produced a **2-file tarball**:
+
+```
+21B   README.md
+677B  package.json          ← no dist. Silently broken publish.
+```
+
+Guard 1 — `nx.json`, covers `nx release` and `nx release version`:
+
+```json
+"version": {
+  "currentVersionResolver": "disk",
+  "preVersionCommand": "npx nx build @nx-demo/design"
+}
+```
+
+*"A command to run after validation of nx release configuration, but before versioning begins.
+Useful for preparing build artifacts. If --dry-run is passed, the command is still executed, but
+with the NX_DRY_RUN environment variable set to 'true'."*
+
+Guard 2 — `packages/design/package.json`, covers **standalone `nx release publish`**, which
+`preVersionCommand` does not touch:
+
+```json
+"nx": {
+  "targets": {
+    "nx-release-publish": { "dependsOn": ["build", "^nx-release-publish"] }
+  }
+}
+```
+
+Keep `^nx-release-publish` in the list — overriding `dependsOn` replaces the inferred value, and
+that entry is what publishes dependencies first.
+
+With both in place the tarball is correct (verified with `npm pack --dry-run`):
+
+```
+21B   README.md
+170B  dist/Button.d.ts
+86B   dist/index.d.ts
+413B  dist/index.js
+823B  package.json          ← 5 files
+```
+
+The double build costs nothing — the second is a cache hit.
+
 #### Release loop
 
 ```bash
-npx nx release version --specifier=minor --stage-changes=false --git-commit=false --git-tag=false
-npx nx build @nx-demo/design && npx nx release publish
+npx nx release --dry-run --first-release   # interactive; --first-release needed until a tag exists
+npx nx release --first-release             # version → changelog → commit → tag → publish
 rm -rf apps/*/node_modules && npm install
+```
+
+Granular, keeping git untouched:
+
+```bash
+npx nx release version --specifier=minor --stage-changes=false --git-commit=false --git-tag=false
+npx nx release publish
 ```
 
 ⚠️ **`npm` does not reliably prune stale nested `node_modules`.** After changing florey's range

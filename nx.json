@@ -47,7 +47,8 @@
       "pattern": "{projectName}@{version}"
     },
     "version": {
-      "currentVersionResolver": "disk"
+      "currentVersionResolver": "disk",
+      "preVersionCommand": "npx nx build @nx-demo/design"
     },
     "changelog": {
       "workspaceChangelog": false,
