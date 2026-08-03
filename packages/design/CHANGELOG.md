@@ -1,3 +1,18 @@
+## 4.2.0 (2026-08-03)
+
+### 🚀 Features
+
+- **design:** add new component
+- **design:** add new version
+
+### 🩹 Fixes
+
+- verdaccio not working
+
+### ❤️ Thank You
+
+- Vahid Mohammadi
+
 ## 4.1.0 (2026-07-30)
 
 This was a version bump only for @nx-demo/design to align it with other projects, there were no code changes.
