@@ -1,3 +1,17 @@
+# 5.0.0 (2026-08-03)
+
+### 🩹 Fixes
+
+- ⚠️  **design:** remove the ButtonText component
+
+### ⚠️  Breaking Changes
+
+- **design:** remove the ButtonText component
+
+### ❤️ Thank You
+
+- Vahid Mohammadi
+
 ## 4.2.0 (2026-08-03)
 
 ### 🚀 Features
