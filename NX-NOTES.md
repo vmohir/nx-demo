@@ -807,29 +807,35 @@ from `^1.0.0` to `^2.0.0`, a phantom `apps/florey/node_modules/@nx-demo/design@1
 had no effect. Always `rm -rf apps/*/node_modules` before re-resolving, or trust the lockfile over
 the directory listing.
 
-#### ⚠️ Nx's graph does NOT know about the pin
+#### ✅ Nx's graph IS version-aware (corrected)
 
-The project graph is built from **source imports and package names**, not from the installed
-`node_modules` tree. So even though `fleming` consumes `design@1.0.0` from the registry and is
-completely insulated from local `design` edits, Nx still reports:
+> An earlier revision of this file claimed the opposite — that the graph ignores the pin and
+> `affected` always over-selects. **That was wrong**, measured with a stale graph cache. Always
+> `npx nx reset` before trusting a graph observation.
+
+Nx resolves each import through the **actual `node_modules` tree**. When
+`import '@nx-demo/design'` lands on a registry tarball it becomes an *external* node and **no
+internal edge is created**; when it lands on the workspace symlink, the edge exists. Measured
+after `nx reset`, with local design at `5.0.0`:
 
 ```
+fleming  ^1.0.0 → REGISTRY 1.0.0 (nested real dir)   →  edges: ["@nx-demo/scripts"]
+florey   ^5.0.0 → DISK 5.0.0 (workspace symlink)     →  edges: ["@nx-demo/design","@nx-demo/scripts"]
+
 $ npx nx show projects --affected --files=packages/design/src/Button.tsx
-["@nx-demo/design","@nx-demo/fleming","@nx-demo/florey"]
+["@nx-demo/design","@nx-demo/florey"]        ← fleming correctly absent
 ```
 
-`fleming` is still listed. Consequences:
+**The graph follows resolution, so changing the version changes the graph.** Writing `6.0.0` into
+`packages/design/package.json` and re-running `npm install` pushes florey onto the registry and the
+edge disappears:
 
-1. **`nx affected` over-selects** — `fleming` rebuilds and re-lints on `design` changes it cannot
-   see. Wasteful, but safe.
-2. **`dependsOn: ["^build"]`** builds local `design` before `fleming` for no reason.
-3. **The dangerous one:** if `design@1.0.0` in the registry has a bug, editing local `design` will
-   *not* fix `fleming` — but Nx's graph implies it will. You can "fix" the lib, watch `fleming`
-   rebuild green, and ship the bug. The only real fix is publishing a new `1.x` and moving
-   fleming's range.
+| local design | florey resolves | design→florey edge | `affected` |
+|---|---|---|---|
+| `5.0.0` | DISK 5.0.0 | present | `[design, florey]` |
+| `6.0.0` | REGISTRY 5.0.0 | **gone** | **`[design]`** |
 
-This is the concrete cost of option A: you keep the app in the monorepo but lose the guarantee
-that the monorepo is testing what ships.
+This is the lever for CI selection — see §4.6.
 
 #### ⚠️ `.npmrc` makes the repo depend on a running registry
 
@@ -837,6 +843,101 @@ With `@nx-demo:registry=http://localhost:4873` committed and any app pinned to a
 version, **`npm install` fails unless verdaccio is running.** That breaks CI and any fresh clone.
 For anything beyond a local experiment, point the scope at a real registry (npm, GitHub Packages)
 instead of localhost.
+
+### 4.6 CI with pinned dependents
+
+**The problem.** A PR makes a breaking change to `design` (`fix(design)!: …`). The version bump
+only happens on trunk at release time, so *inside the PR* design's manifest still says `5.0.0`.
+florey declares `^5.0.0`, which still matches, so florey links to the **local, already-broken**
+source and its build fails — even though after release florey will pin to a 5.x tarball and be
+fine. The PR's tree represents a state that will never exist.
+
+**The fix — apply the bump before installing.** Don't try to feed anything into `nx affected`;
+make the tree coherent and the graph follows (§4.4).
+
+```bash
+# 1. capture the PR's real changed files BEFORE mutating anything
+FILES=$(git diff --name-only origin/master...HEAD | paste -sd, -)
+
+# 2. apply the version bump that merging will apply
+npx nx release version --stage-changes=false --git-commit=false --git-tag=false
+
+# 3. re-resolve — pinned dependents fall back to their registry tarballs
+npm install
+
+# 4. affected against the PR's files, on the post-bump graph
+npx nx affected -t lint typecheck build --files="$FILES"
+```
+
+Prerequisites:
+
+- **`specifierSource` must not be `prompt`** — that's the default and it *hangs a CI job*. Now set
+  to `"conventional-commits"` so the bump is derived from `feat:` / `fix:` / `!` commits.
+  ⚠️ It **forces `currentVersionResolver: "git-tag"`**:
+  ```
+  NX  Invalid currentVersionResolver "disk" ... Must be "git-tag" when
+      "specifierSource" is "conventional-commits"
+  ```
+  Inherent — the bump is computed relative to the last release, so the current version has to come
+  from the tag. Consequence: `releaseTag.pattern` becomes **load-bearing**, since version
+  resolution now parses `@nx-demo/design@5.0.0` with it. Changing the pattern orphans every
+  existing tag. `fallbackCurrentVersionResolver: "disk"` is set so a project with no tag yet reads
+  its manifest instead of erroring.
+  Verified non-interactive:
+  ```
+  @nx-demo/design 🏷️  Resolved the current version as 5.0.0 from git tag "@nx-demo/design@5.0.0"
+  @nx-demo/design 🚫 No changes were detected using git history and the conventional commits standard
+  ```
+  Also note: **a release with no `feat`/`fix`/breaking commits is a silent no-op**, not an error.
+  Customise which types bump what via `release.conventionalCommits.types` / `useCommitScope`.
+- `fetch-depth: 0`, and the registry must be reachable (§4.4 `.npmrc` warning).
+
+⚠️ **Why step 4 uses `--files` and not `--base`/`--head`.** Step 3 rewrites `package-lock.json`,
+and a lockfile change makes **every** project affected:
+
+```
+$ npx nx show projects --affected --files=package-lock.json
+["nx-demo","@nx-demo/scripts","@nx-demo/fleming","@nx-demo/florey","@nx-demo/design"]
+```
+
+Driving `affected` off a git range after step 3 would therefore re-select everything and defeat the
+whole exercise. Capture the file list first, use it explicitly.
+
+⚠️ **npm lockfile stickiness is asymmetric.** Once a registry resolution is written into the lock,
+`npm install` keeps it even after the workspace copy would satisfy the range again. Restoring
+design `6.0.0 → 5.0.0` left florey on registry `5.0.0` instead of relinking to disk. npm
+re-resolves when the current resolution becomes *invalid*, but does not optimise back. Delete the
+lock entry (or `rm -rf apps/*/node_modules && rm package-lock.json`) if you need the link back.
+Note `npm ci` is not a substitute in step 3 — it refuses to run when `package.json` and the lock
+disagree, which is exactly the state step 2 creates.
+
+#### Does skipping the pinned app hide real breakage?
+
+No — it defers it to the right place. A pinned app builds against its **old** tarball, so a
+breaking change upstream genuinely cannot affect it. The incompatibility surfaces when somebody
+moves that app's range, and *that* is a change to the app, so `affected` selects it and CI checks
+it then.
+
+This repo is the worked example. History:
+
+```
+ed9efbe feat(design): add new component          ← added ButtonText, published 4.2.0
+3f2bf78 fix(design)!: remove the ButtonText…     ← breaking, published 5.0.0
+```
+
+`apps/florey/src/App.tsx` still does `import { Button, ButtonText } from '@nx-demo/design'`, and
+only `4.2.0` ever exported `ButtonText`:
+
+```
+4.1.0   no ButtonText
+4.2.0   HAS ButtonText
+5.0.0   no ButtonText
+```
+
+florey's committed range is `^5.0.0`, so it now fails with
+`error TS2305: Module '"@nx-demo/design"' has no exported member 'ButtonText'`. That is CI working
+correctly: the range was moved to a major that dropped the API florey uses. Fix is either
+`^4.0.0` (resolves 4.2.0, keeps working) or drop the `ButtonText` import from florey.
 
 #### Distribution options, for reference
 
