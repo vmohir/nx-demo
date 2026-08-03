@@ -14,7 +14,6 @@ export function Button({ label, onClick }: ButtonProps) {
         onClick={onClick}
         style={{
           padding: '8px 16px',
-          borderRadius: 6,
           border: '1px solid #3b5bdb',
           background: '#4c6ef5',
           color: 'white',
