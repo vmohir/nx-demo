@@ -27,3 +27,5 @@ export function Button({ label, onClick }: ButtonProps) {
     </>
   );
 }
+
+export const ButtonText = "Click Me!";

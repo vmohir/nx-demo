@@ -1,2 +1,2 @@
-export { Button } from './Button.js';
+export { Button, ButtonText } from './Button.tsx';
 export type { ButtonProps } from './Button.js';
