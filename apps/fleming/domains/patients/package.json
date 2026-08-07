@@ -1,0 +1,11 @@
+{
+  "name": "@nx-demo/fleming-patients",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "nx": {
+    "tags": ["type:domain", "scope:fleming", "domain:patients"]
+  }
+}

@@ -16,13 +16,13 @@ Reference for this workspace. Nx **23.1.0**, package-based install (devDependenc
 
 A target is an npm script plus the metadata Nx needs to be smart:
 
-| Property | Question it answers |
-|---|---|
-| `executor` / `command` | how do I run this? |
-| `inputs` | which files, if changed, make the result different? |
-| `outputs` | which files does it produce? |
-| `dependsOn` | what must run before it? |
-| `cache` | may I skip it and replay a previous result? |
+| Property               | Question it answers                                 |
+|------------------------|-----------------------------------------------------|
+| `executor` / `command` | how do I run this?                                  |
+| `inputs`               | which files, if changed, make the result different? |
+| `outputs`              | which files does it produce?                        |
+| `dependsOn`            | what must run before it?                            |
+| `cache`                | may I skip it and replay a previous result?         |
 
 Strip that metadata and you're back to npm scripts — which is exactly why
 `npm run build --workspaces` can neither order nor cache anything.
@@ -835,7 +835,7 @@ edge disappears:
 | `5.0.0` | DISK 5.0.0 | present | `[design, florey]` |
 | `6.0.0` | REGISTRY 5.0.0 | **gone** | **`[design]`** |
 
-This is the lever for CI selection — see §4.6.
+This is the lever for CI selection — see *CI with pinned dependents* below.
 
 #### ⚠️ `.npmrc` makes the repo depend on a running registry
 
@@ -844,7 +844,7 @@ version, **`npm install` fails unless verdaccio is running.** That breaks CI and
 For anything beyond a local experiment, point the scope at a real registry (npm, GitHub Packages)
 instead of localhost.
 
-### 4.6 CI with pinned dependents
+#### CI with pinned dependents
 
 **The problem.** A PR makes a breaking change to `design` (`fix(design)!: …`). The version bump
 only happens on trunk at release time, so *inside the PR* design's manifest still says `5.0.0`.
@@ -939,11 +939,97 @@ florey's committed range is `^5.0.0`, so it now fails with
 correctly: the range was moved to a major that dropped the API florey uses. Fix is either
 `^4.0.0` (resolves 4.2.0, keeps working) or drop the `ButtonText` import from florey.
 
+#### 🔎 Is this approach right? — findings from researching it (Aug 2026)
+
+Researched whether Nx has a first-class solution, or whether there's an established practice.
+Short answer: **Nx has no documented answer for this pattern, and the mainstream answer to the
+underlying problem is a different technique entirely.**
+
+**1. Nx's own decision doc doesn't cover it.**
+[Dependency Management Strategies](https://nx.dev/docs/concepts/decisions/dependency-management)
+documents exactly two strategies — *independently maintained dependencies* (per-project
+`package.json`) and *single version policy* (root `package.json` as source of truth). It says Nx
+supports both and that single version policy "typically [results] in less total work" long-term.
+It does **not** discuss apps in the same repo consuming different *published* versions of an
+internal library. That scenario is absent from the docs.
+
+**2. The `workspace:` protocol shows the intended design.** Nx's convention for internal deps is
+`workspace:*`, which literally means *"this project is in the same repository and not an npm
+package."* Only **pnpm and bun** swap it for a real version at publish time; npm can't, which is
+why this repo hand-writes concrete ranges instead. There's an open request to *restore*
+`workspace:`/`file:` references after publishing
+([nx#20978](https://github.com/nrwl/nx/issues/20978)) precisely because that round-trip is awkward.
+
+**3. Version plans are a better bump source than parsing a dry-run.** The one genuinely useful
+feature for the CI recipe. A PR drops a markdown file in `.nx/version-plans/`:
+
+```markdown
+---
+design: major
+---
+Removed the ButtonText component.
+```
+
+- `nx release plan` generates it interactively
+- `nx release plan:check` validates in CI that every touched project has a plan, exits non-zero
+  otherwise, and accepts the same `--base`/`--head` options as `nx affected`
+- `ignorePatternsForPlanCheck` excludes files that shouldn't require a plan (tests, etc.)
+
+So the intended bump becomes **declared, reviewable data inside the PR** instead of something
+parsed out of `nx release version --dry-run` stdout. **But** the version is still applied *only at
+release time* — the docs call a version plan "a *plan* to version; a plan which will be *applied*
+sometime in the future." It does not remove step 2 of the CI recipe; it just makes the bump you
+apply trustworthy. See
+[File Based Versioning](https://nx.dev/docs/guides/nx-release/file-based-versioning-version-plans).
+
+**4. This corner of Nx is rough.** Issues clustering around this workflow:
+
+| Issue | Reported problem |
+|---|---|
+| [#34211](https://github.com/nrwl/nx/issues/34211) | since v22, "relevant commits" for a project are computed via `nx affected` rather than touched files → regressions for `independent` projects |
+| [#28336](https://github.com/nrwl/nx/issues/28336) | release doesn't propagate the new version to dependent projects |
+| [#20978](https://github.com/nrwl/nx/issues/20978) | restore `workspace:`/`file:` references after publishing |
+| [#17186](https://github.com/nrwl/nx/discussions/17186) | CI that can't commit to main ends up publishing packages depending on `0.0.0` |
+| [#22073](https://github.com/nrwl/nx/issues/22073) | `nx release` not pushing version changes to source control in CI |
+
+**5. Nothing documents the "apply the bump before install" trick.** Found no prior art for it.
+The recipe above is bespoke to this repo, not an established practice — weigh that accordingly.
+
+**6. The mainstream answer is Parallel Change, not version pinning.**
+[Parallel Change](https://www.martinfowler.com/bliki/ParallelChange.html) (expand / migrate /
+contract) is the standard pattern for a backward-incompatible change whose consumers can't all
+migrate at once:
+
+1. **Expand** — add the new API alongside the old; deprecate the old. Non-breaking → minor release.
+2. **Migrate** — move consumers over, one PR at a time, on their own schedule.
+3. **Contract** — remove the old API once nothing uses it. The breaking release now costs nothing.
+
+And the reason this fits a monorepo specifically: the selling point is that a breaking change in a
+shared library and the fix in every consumer **land in the same PR**. Pinning consumers inside a
+monorepo deliberately gives that up — reintroducing polyrepo coordination costs while still paying
+monorepo tooling costs.
+
+**This repo is a textbook counter-example.** Commit `3f2bf78 fix(design)!: remove the ButtonText
+component` performed *contract* with no *migrate* phase, while `florey` still imported
+`ButtonText`. Parallel Change would have been: deprecate `ButtonText` → update florey → remove it.
+Every commit green, no pinning, no CI gymnastics, no verdaccio.
+
+**Assessment.** If there's no hard external constraint, **drop the pinning**: single version policy
+plus Parallel Change makes both CI problems not exist — no false failures, no unnecessary builds,
+no bump-before-install step, no `--files` workaround for lockfile churn, no registry dependency in
+CI. Keep pinning only for a real constraint (florey on a frozen release train, or an external team
+consuming `design` so real published majors are needed anyway). If you keep it, switch the bump
+source to **version plans** and add `nx release plan:check` to PR CI.
+
+Worth stating plainly: this took a bespoke recipe, two npm quirks (lockfile stickiness, stale
+nested `node_modules`), a `--files` workaround, and a running registry. That's not Nx being
+deficient — it's friction from using a monorepo to do polyrepo versioning.
+
 #### Distribution options, for reference
 
 | Option | What it takes | Trade-off |
 |---|---|---|
-| **A. Publish design, apps pin ranges** (current) | as above | Real divergence. Pinned app stops testing against HEAD; Nx's graph lies about it |
+| **A. Publish design, apps pin ranges** (current) | as above | Real divergence, and `affected` correctly skips pinned apps (the graph is version-aware). But a pinned app stops testing against HEAD, and this is undocumented territory — see the research findings above |
 | **B. Extract design to its own repo** | separate repo + release cadence | Cleanest expression of independent versioning. Loses atomic cross-project changes |
 | **C. Stay single-version** | revert apps to `"*"`, re-add `private: true` | Both apps track HEAD. Versions/tags/changelogs still produced for external consumers |
 
@@ -1088,6 +1174,11 @@ Minimum viable pipeline:
 
 Without `nx-set-shas`, do it manually: `--base=origin/master --head=HEAD`.
 
+⚠️ **This minimal pipeline does not work while any app pins a published `design` version.** `npm ci`
+needs the registry reachable, and `--base`/`--head` selection has the version-bump timing problem.
+See *CI with pinned dependents* in §4.4 for the variant that handles it — and the research findings
+there for why you might not want to be in that situation at all.
+
 With Nx Cloud you can add distribution across machines:
 
 ```yaml
@@ -1174,7 +1265,14 @@ Powerpack. `conformance` runs custom workspace rules (naming, structure); `owner
 
 ## 6. Suggested next steps
 
-1. `nx release` with `projectsRelationship` (§4.4) — the versioning decision.
+1. **Decide whether to keep the version pinning at all** (§4.4 research findings). Recommended:
+   drop it in favour of single version policy + Parallel Change, which removes the whole class of
+   CI problem. If keeping it, move the bump source to **version plans** and add
+   `nx release plan:check` to PR CI.
+2. **Resolve the current `ButtonText` breakage** — `apps/florey` has an *uncommitted* range bump to
+   `^5.0.0`, but `5.0.0` dropped `ButtonText` which florey still imports. Either revert to
+   `^4.0.0` (resolves 4.2.0, which has it) or drop the import.
+3. `nx release` with `projectsRelationship` (§4.4) — the versioning decision.
 2. Consider raising `@typescript-eslint/no-non-null-assertion` to `error` and fixing the two
    `document.getElementById('root')!` call sites, or silencing it — it currently warns on every
    lint run in both apps.

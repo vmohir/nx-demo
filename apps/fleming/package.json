@@ -14,10 +14,19 @@
     "tags": [
       "type:app",
       "scope:fleming"
-    ]
+    ],
+    "targets": {
+      "lint": {
+        "options": {
+          "command": "eslint . --ignore-pattern \"domains/**\""
+        }
+      }
+    }
   },
   "dependencies": {
     "@nx-demo/design": "^1.0.0",
+    "@nx-demo/fleming-appointments": "*",
+    "@nx-demo/fleming-patients": "*",
     "@nx-demo/scripts": "*",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
