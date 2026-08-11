@@ -1,6 +1,6 @@
 import { Button } from '@nx-demo/design';
 import { greet } from '@nx-demo/scripts';
-import { listPatients } from './patients.js';
+import { listPatients } from 'domains/patients/src/patients';
 
 export function PatientsPanel() {
   const patients = listPatients();

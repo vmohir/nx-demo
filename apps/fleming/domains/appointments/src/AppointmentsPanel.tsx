@@ -1,7 +1,7 @@
 import { Button } from '@nx-demo/design';
 import { greet } from '@nx-demo/scripts';
 import { listPatients } from '@nx-demo/fleming-patients';
-import { listAppointments } from './appointments.js';
+import { listAppointments } from 'domains/appointments/src/appointments';
 
 export function AppointmentsPanel() {
   const appointments = listAppointments();

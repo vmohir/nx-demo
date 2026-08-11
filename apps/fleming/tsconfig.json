@@ -4,7 +4,10 @@
     "jsx": "react-jsx",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "declaration": false,
-    "noEmit": true
+    "noEmit": true,
+    // every import inside Fleming is written from the app root:
+    // "src/App", "domains/appointments/src/appointments"
+    "baseUrl": "."
   },
   "include": ["src", "domains"]
 }

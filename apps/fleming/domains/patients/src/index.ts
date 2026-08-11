@@ -1,3 +1,3 @@
-export { PatientsPanel } from './PatientsPanel.tsx';
-export type { Patient } from './patients.js';
-export { listPatients } from './patients.js';
+export { PatientsPanel } from 'domains/patients/src/PatientsPanel';
+export type { Patient } from 'domains/patients/src/patients';
+export { listPatients } from 'domains/patients/src/patients';
